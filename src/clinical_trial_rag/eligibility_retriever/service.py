@@ -6,7 +6,11 @@ from typing import Sequence
 
 from clinical_trial_rag.blinded_role_guard import BlindedRoleGuardService
 from clinical_trial_rag.dialog_coref_tracker import ResolvedDialogQuery, tokenize_with_offsets
-from clinical_trial_rag.protocol_amend_vault import ProtocolAmendVaultService, ProtocolClause
+from clinical_trial_rag.protocol_amend_vault import (
+    EffectiveProtocolSnapshot,
+    ProtocolAmendVaultService,
+    ProtocolClause,
+)
 
 from .contracts import (
     ClauseEvidenceHit,
@@ -191,8 +195,13 @@ class EligibilityRetrieverService:
         user_id: str,
         as_of_timestamp: str,
         resolved_query: ResolvedDialogQuery,
+        snapshot_override: EffectiveProtocolSnapshot | None = None,
     ) -> RetrievalOutcome:
-        snapshot = self.amend_vault.get_effective_snapshot(protocol_id, as_of_timestamp)
+        # 分中心伦理备案裁定可注入站点适用快照（可能是本中心已备案的旧版）；
+        # 未注入时保持总中心按 as_of 截断的默认快照（TRAP-42）。
+        snapshot = snapshot_override or self.amend_vault.get_effective_snapshot(
+            protocol_id, as_of_timestamp
+        )
         acl_digest = self.role_guard.compute_acl_digest(
             protocol_id=protocol_id,
             site_id=site_id,

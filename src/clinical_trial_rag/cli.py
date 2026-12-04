@@ -45,6 +45,40 @@ def build_parser() -> argparse.ArgumentParser:
     export_cmd = subparsers.add_parser("export-ledger", help="Atomically export SQLite WAL query ledger to JSON.")
     export_cmd.add_argument("--output", required=True)
 
+    filing_cmd = subparsers.add_parser(
+        "site-filings", help="Manage sub-center ethics filings (备案/暂停/撤回) and rulings."
+    )
+    filing_sub = filing_cmd.add_subparsers(dest="filing_command", required=True)
+
+    filing_list = filing_sub.add_parser("list", help="List site ethics filings.")
+    filing_list.add_argument("--protocol-id", default="")
+    filing_list.add_argument("--site-id", default="")
+    filing_list.add_argument("--status", default="")
+
+    filing_file = filing_sub.add_parser("file", help="Register (idempotent retry) a site ethics filing.")
+    filing_file.add_argument("--protocol-id", required=True)
+    filing_file.add_argument("--site-id", required=True)
+    filing_file.add_argument("--amendment-id", required=True)
+    filing_file.add_argument("--filing-no", default="")
+    filing_file.add_argument("--filed-at", default="")
+    filing_file.add_argument("--note", default="")
+
+    filing_update = filing_sub.add_parser("update", help="Suspend/withdraw/restore a site filing (optimistic lock).")
+    filing_update.add_argument("--filing-id", default="")
+    filing_update.add_argument("--protocol-id", default="")
+    filing_update.add_argument("--site-id", default="")
+    filing_update.add_argument("--amendment-id", default="")
+    filing_update.add_argument("--status", required=True, choices=["FILED", "SUSPENDED", "WITHDRAWN"])
+    filing_update.add_argument("--expected-version", type=int, required=True)
+    filing_update.add_argument("--updated-at", default="")
+    filing_update.add_argument("--reason", default="")
+
+    filing_resolve = filing_sub.add_parser("resolve", help="Dry-run site version ruling for a query.")
+    filing_resolve.add_argument("--protocol-id", required=True)
+    filing_resolve.add_argument("--site-id", required=True)
+    filing_resolve.add_argument("--asked-at", required=True)
+    filing_resolve.add_argument("--query", required=True)
+
     serve_cmd = subparsers.add_parser("serve", help="Run pure-stdlib HTTP diagnostic and retrieval server.")
     serve_cmd.add_argument("--host", default=os.environ.get("CTRAG_HOST", "127.0.0.1"))
     serve_cmd.add_argument("--port", type=int, default=int(os.environ.get("CTRAG_PORT", "8000")))
@@ -132,6 +166,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         export_summary = pipeline.export_ledger(args.output)
         _emit_json(export_summary.to_dict())
         return 0
+
+    if args.command == "site-filings":
+        if args.filing_command == "list":
+            filings = pipeline.site_filings.list_filings(
+                protocol_id=args.protocol_id or None,
+                site_id=args.site_id or None,
+                status=args.status or None,
+            )
+            _emit_json({"count": len(filings), "filings": [item.to_dict() for item in filings]})
+            return 0
+        if args.filing_command == "file":
+            filing, created = pipeline.site_filings.register_filing(
+                protocol_id=args.protocol_id,
+                site_id=args.site_id,
+                amendment_id=args.amendment_id,
+                filing_no=args.filing_no,
+                filed_at=args.filed_at,
+                note=args.note,
+            )
+            _emit_json({"created": created, "idempotent_replay": not created, "filing": filing.to_dict()})
+            return 0
+        if args.filing_command == "update":
+            updated = pipeline.site_filings.update_filing_status(
+                new_status=args.status,
+                expected_version=args.expected_version,
+                filing_id=args.filing_id or None,
+                protocol_id=args.protocol_id or None,
+                site_id=args.site_id or None,
+                amendment_id=args.amendment_id or None,
+                updated_at=args.updated_at,
+                reason=args.reason,
+            )
+            _emit_json({"filing": updated.to_dict()})
+            return 0
+        if args.filing_command == "resolve":
+            resolution = pipeline.resolve_site_filing(
+                protocol_id=args.protocol_id,
+                site_id=args.site_id,
+                asked_at=args.asked_at,
+                query=args.query,
+            )
+            _emit_json({"resolution": resolution.to_dict()})
+            return 0
 
     if args.command == "serve":
         if not args.skip_seed and Path(args.sample_dir).is_dir():

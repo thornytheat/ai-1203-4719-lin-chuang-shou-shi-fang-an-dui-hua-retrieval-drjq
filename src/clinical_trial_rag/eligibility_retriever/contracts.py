@@ -74,6 +74,8 @@ class RetrievalOutcome:
     excluded_future_amendments: tuple[str, ...]
     hits: tuple[ClauseEvidenceHit, ...]
     idf_snapshot: dict[str, float] = field(default_factory=dict)
+    site_filing_digest: str = ""
+    filing_attribution: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +93,8 @@ class RetrievalOutcome:
             "denied_reasons": dict(self.denied_reasons),
             "excluded_future_amendments": list(self.excluded_future_amendments),
             "hits": [hit.to_dict() for hit in self.hits],
+            "site_filing_digest": self.site_filing_digest,
+            "filing_attribution": dict(self.filing_attribution),
         }
 
 

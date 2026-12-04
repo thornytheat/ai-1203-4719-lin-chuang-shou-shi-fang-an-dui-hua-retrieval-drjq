@@ -1,4 +1,5 @@
 from .contracts import (
+    AmendmentBodyConflictError,
     AmendmentDiffReport,
     AmendmentValidationError,
     EffectiveProtocolSnapshot,
@@ -9,6 +10,7 @@ from .contracts import (
 from .service import ProtocolAmendVaultService, normalize_to_utc, utc_bucket_key
 
 __all__ = [
+    "AmendmentBodyConflictError",
     "AmendmentDiffReport",
     "AmendmentValidationError",
     "EffectiveProtocolSnapshot",

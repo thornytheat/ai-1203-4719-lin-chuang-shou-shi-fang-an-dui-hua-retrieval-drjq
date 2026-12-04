@@ -6,9 +6,10 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 from .contracts import (
+    AmendmentBodyConflictError,
     AmendmentDiffReport,
     AmendmentValidationError,
     EffectiveProtocolSnapshot,
@@ -141,13 +142,47 @@ class ProtocolAmendVaultService:
         clauses_payload: Iterable[dict[str, Any]],
         supersedes: str | None = None,
     ) -> ProtocolAmendment:
+        """Ingest an amendment; identical retries are idempotent no-ops.
+
+        修订入库重试不得覆盖已入库（含已生效）正文：同一
+        ``(protocol_id, amendment_id)`` 且内容指纹一致时原样返回既有修订；
+        指纹不一致时抛 :class:`AmendmentBodyConflictError`，绝不 DELETE/重写条款。
+        """
+        amendment, _replayed = self.ingest_amendment_idempotent(
+            protocol_id=protocol_id,
+            amendment_id=amendment_id,
+            ethics_approval_no=ethics_approval_no,
+            effective_at=effective_at,
+            summary=summary,
+            clauses_payload=clauses_payload,
+            supersedes=supersedes,
+        )
+        return amendment
+
+    def ingest_amendment_idempotent(
+        self,
+        protocol_id: str,
+        amendment_id: str,
+        ethics_approval_no: str,
+        effective_at: str,
+        summary: str,
+        clauses_payload: Iterable[dict[str, Any]],
+        supersedes: str | None = None,
+    ) -> tuple[ProtocolAmendment, bool]:
+        """Return ``(amendment, replayed)``; ``replayed=True`` means an identical
+        retry was served from storage without any overwrite."""
         if not protocol_id.strip() or not amendment_id.strip():
             raise AmendmentValidationError("protocol_id and amendment_id must be non-empty")
+        protocol_key = protocol_id.strip()
+        amendment_key = amendment_id.strip()
+        ethics_no = ethics_approval_no.strip()
+        summary_text = summary.strip()
+        supersedes_key = supersedes.strip() if supersedes else None
         effective_utc, effective_epoch = normalize_to_utc(effective_at)
         parsed_clauses = tuple(
             ProtocolClause(
-                protocol_id=protocol_id.strip(),
-                amendment_id=amendment_id.strip(),
+                protocol_id=protocol_key,
+                amendment_id=amendment_key,
                 clause_id=str(item["clause_id"]),
                 section=str(item.get("section", "未分类")),
                 blinded_tier=str(item.get("blinded_tier", "PUBLIC_PROTOCOL")),
@@ -158,42 +193,64 @@ class ProtocolAmendVaultService:
             for item in clauses_payload
         )
         if not parsed_clauses:
-            raise AmendmentValidationError(f"Amendment '{amendment_id}' must contain at least one clause")
+            raise AmendmentValidationError(f"Amendment '{amendment_key}' must contain at least one clause")
         digest = self._compute_revision_digest(
-            protocol_id=protocol_id.strip(),
-            amendment_id=amendment_id.strip(),
+            protocol_id=protocol_key,
+            amendment_id=amendment_key,
             effective_at_utc=effective_utc,
             clauses=parsed_clauses,
         )
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                """
+                SELECT ethics_approval_no, effective_at_utc, effective_epoch,
+                       supersedes, summary, revision_digest
+                FROM protocol_amendments
+                WHERE protocol_id = ? AND amendment_id = ?
+                """,
+                (protocol_key, amendment_key),
+            ).fetchone()
+            if existing is not None:
+                header_matches = (
+                    str(existing["revision_digest"]) == digest
+                    and str(existing["ethics_approval_no"]) == ethics_no
+                    and str(existing["effective_at_utc"]) == effective_utc
+                    and int(existing["effective_epoch"]) == effective_epoch
+                    and (
+                        str(existing["supersedes"]) if existing["supersedes"] is not None else None
+                    )
+                    == supersedes_key
+                    and str(existing["summary"]) == summary_text
+                    and self._clause_body_matches(conn, protocol_key, amendment_key, parsed_clauses)
+                )
+                if header_matches:
+                    # 幂等重试：不执行任何 UPDATE/DELETE/INSERT，既有正文与回执引用原样保留。
+                    return self.get_amendment(protocol_key, amendment_key), True  # type: ignore[return-value]
+                raise AmendmentBodyConflictError(
+                    protocol_id=protocol_key,
+                    amendment_id=amendment_key,
+                    existing_digest=str(existing["revision_digest"]),
+                    incoming_digest=digest,
+                )
+
             conn.execute(
                 """
                 INSERT INTO protocol_amendments (
                     protocol_id, amendment_id, ethics_approval_no, effective_at_utc,
                     effective_epoch, supersedes, summary, revision_digest
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(protocol_id, amendment_id) DO UPDATE SET
-                    ethics_approval_no = excluded.ethics_approval_no,
-                    effective_at_utc = excluded.effective_at_utc,
-                    effective_epoch = excluded.effective_epoch,
-                    supersedes = excluded.supersedes,
-                    summary = excluded.summary,
-                    revision_digest = excluded.revision_digest
                 """,
                 (
-                    protocol_id.strip(),
-                    amendment_id.strip(),
-                    ethics_approval_no.strip(),
+                    protocol_key,
+                    amendment_key,
+                    ethics_no,
                     effective_utc,
                     effective_epoch,
-                    supersedes.strip() if supersedes else None,
-                    summary.strip(),
+                    supersedes_key,
+                    summary_text,
                     digest,
                 ),
-            )
-            conn.execute(
-                "DELETE FROM protocol_clauses WHERE protocol_id = ? AND amendment_id = ?",
-                (protocol_id.strip(), amendment_id.strip()),
             )
             conn.executemany(
                 """
@@ -217,7 +274,39 @@ class ProtocolAmendVaultService:
                     for clause in parsed_clauses
                 ],
             )
-        return self.get_amendment(protocol_id.strip(), amendment_id.strip())  # type: ignore[return-value]
+        return self.get_amendment(protocol_key, amendment_key), False  # type: ignore[return-value]
+
+    @staticmethod
+    def _clause_body_matches(
+        conn: sqlite3.Connection,
+        protocol_id: str,
+        amendment_id: str,
+        parsed_clauses: Sequence[ProtocolClause],
+    ) -> bool:
+        rows = conn.execute(
+            """
+            SELECT clause_id, blinded_tier, site_scope_json, title, text, text_sha256
+            FROM protocol_clauses
+            WHERE protocol_id = ? AND amendment_id = ?
+            """,
+            (protocol_id, amendment_id),
+        ).fetchall()
+        if len(rows) != len(parsed_clauses):
+            return False
+        stored = {str(row["clause_id"]): row for row in rows}
+        for clause in parsed_clauses:
+            row = stored.get(clause.clause_id)
+            if row is None:
+                return False
+            if str(row["text_sha256"]) != clause.text_sha256:
+                return False
+            if str(row["blinded_tier"]) != clause.blinded_tier:
+                return False
+            if str(row["title"]) != clause.title or str(row["text"]) != clause.text:
+                return False
+            if json.loads(str(row["site_scope_json"])) != list(clause.site_scope):
+                return False
+        return True
 
     def _fetch_clauses(self, conn: sqlite3.Connection, protocol_id: str, amendment_id: str) -> tuple[ProtocolClause, ...]:
         rows = conn.execute(

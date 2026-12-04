@@ -110,6 +110,7 @@ class EvidenceBrief:
     expired_notice: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     cache_hit: bool = False
     cache_key: str = ""
+    filing_attribution: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,4 +134,5 @@ class EvidenceBrief:
             "expired_notice": list(self.expired_notice),
             "cache_hit": self.cache_hit,
             "cache_key": self.cache_key,
+            "filing_attribution": dict(self.filing_attribution),
         }

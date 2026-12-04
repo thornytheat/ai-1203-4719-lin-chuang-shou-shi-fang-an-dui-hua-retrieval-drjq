@@ -26,6 +26,7 @@ class CacheFingerprint:
     revision_digest: str
     acl_digest: str
     query_key: str
+    site_filing_digest: str = ""
 
     def key(self) -> str:
         payload = {
@@ -37,6 +38,7 @@ class CacheFingerprint:
             "revision_digest": self.revision_digest,
             "acl_digest": self.acl_digest,
             "query_key": self.query_key,
+            "site_filing_digest": self.site_filing_digest,
         }
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()[:24]
@@ -51,6 +53,7 @@ class CacheFingerprint:
             "user_id": self.user_id,
             "revision_digest": self.revision_digest,
             "acl_digest": self.acl_digest,
+            "site_filing_digest": self.site_filing_digest,
         }
 
 
@@ -121,6 +124,7 @@ class CitationExpiryReport:
     retained_clause_ids: tuple[str, ...] = field(default_factory=tuple)
     expired_citations: tuple[ExpiredCitationRecord, ...] = field(default_factory=tuple)
     invalidation_reasons: tuple[str, ...] = field(default_factory=tuple)
+    site_filing_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +139,7 @@ class CitationExpiryReport:
             "retained_clause_ids": list(self.retained_clause_ids),
             "expired_citations": [item.to_dict() for item in self.expired_citations],
             "invalidation_reasons": list(self.invalidation_reasons),
+            "site_filing_digest": self.site_filing_digest,
         }
 
 

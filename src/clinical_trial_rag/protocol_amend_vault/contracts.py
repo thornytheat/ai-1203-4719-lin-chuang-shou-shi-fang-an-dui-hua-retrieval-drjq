@@ -9,6 +9,33 @@ class AmendmentValidationError(ValueError):
     """Raised when a protocol amendment or timestamp fails schema validation."""
 
 
+class AmendmentBodyConflictError(AmendmentValidationError):
+    """Raised when a retry reuses an amendment_id with a different revision body.
+
+    Amendment bodies are immutable once persisted: an at-least-once ingestion
+    retry must resend the identical payload (idempotent no-op); a divergent body
+    under the same identity must never overwrite the already-stored正文.
+    """
+
+    def __init__(
+        self,
+        protocol_id: str,
+        amendment_id: str,
+        existing_digest: str,
+        incoming_digest: str,
+    ) -> None:
+        self.protocol_id = protocol_id
+        self.amendment_id = amendment_id
+        self.existing_digest = existing_digest
+        self.incoming_digest = incoming_digest
+        super().__init__(
+            f"Amendment '{amendment_id}' of protocol '{protocol_id}' already exists with "
+            f"revision digest {existing_digest}; rejected divergent retry payload "
+            f"(digest {incoming_digest}). Persisted amendment body is immutable; "
+            "resend the identical payload for an idempotent retry or ingest a new amendment_id."
+        )
+
+
 @dataclass(frozen=True)
 class ProtocolClause:
     protocol_id: str

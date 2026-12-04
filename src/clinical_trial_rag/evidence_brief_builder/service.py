@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from clinical_trial_rag.citation_expiry_check import CitationExpiryReport
 from clinical_trial_rag.eligibility_retriever import RetrievalOutcome
@@ -155,6 +155,7 @@ class EvidenceBriefBuilderService:
         raw_query: str,
         outcome: RetrievalOutcome,
         expiry_report: CitationExpiryReport,
+        filing_resolution: Any | None = None,
     ) -> EvidenceBrief:
         expired_notice = tuple(item.to_dict() for item in expiry_report.expired_citations)
         has_unblinded_evidence = any(
@@ -188,12 +189,49 @@ class EvidenceBriefBuilderService:
                 cache_key=expiry_report.cache_key,
             )
 
+        # 分中心伦理备案裁定：命中变更筛选条件且新版未备案 → 暂缓，不基于旧版猜测作答。
+        if filing_resolution is not None and getattr(filing_resolution, "defer", False):
+            decision_code = getattr(filing_resolution, "decision_code", "") or (
+                "SITE_FILING_PENDING_CHANGED_CONDITION"
+            )
+            return EvidenceBrief(
+                session_id=session_id,
+                turn_no=turn_no,
+                protocol_id=outcome.protocol_id,
+                site_id=outcome.site_id,
+                user_id=outcome.user_id,
+                as_of_utc=outcome.as_of_utc,
+                active_amendment_id=outcome.active_amendment_id,
+                revision_digest=outcome.revision_digest,
+                acl_digest=outcome.acl_digest,
+                refused=True,
+                decision_code=decision_code,
+                answer_summary=str(getattr(filing_resolution, "basis_reason", "") or "分中心伦理备案状态不允许基于现行旧版作答，已暂缓。"),
+                raw_confidence=0.0,
+                calibrated_confidence=0.0,
+                temperature_used=self.temperature,
+                ood_energy=1.0,
+                citations=(),
+                expired_notice=expired_notice,
+                cache_hit=expiry_report.cache_hit,
+                cache_key=expiry_report.cache_key,
+            )
+
         if outcome.status_code != "OK" or not outcome.hits:
             if outcome.status_code == "ALL_CANDIDATES_BLINDED_DENIED":
                 msg = "当前账号在该中心和方案下无权访问任何候选条款，已按盲态访问控制拦截。"
                 code = outcome.status_code
             elif outcome.status_code == "NO_EFFECTIVE_PROTOCOL_AMENDMENT":
                 msg = "所查时刻尚无已生效的伦理修订方案，未引用未生效草案。"
+                code = outcome.status_code
+            elif outcome.status_code == "SITE_FILING_PENDING_CHANGED_CONDITION":
+                msg = (
+                    "总中心新版已生效但本中心尚未备案，且追问涉及新版变更的筛选条件；"
+                    "为避免旧版漏掉新增排除条件，已暂缓作答，待分中心伦理备案完成后重试。"
+                )
+                code = outcome.status_code
+            elif outcome.status_code == "SITE_NO_EFFECTIVE_SITE_FILING":
+                msg = "本中心在该时刻没有任何有效伦理备案版本，无法确定可引用的适用修订，已暂缓作答。"
                 code = outcome.status_code
             else:
                 msg = "未在当前生效且已授权的方案条款中检索到有效依据，拒绝猜测作答。"
@@ -290,6 +328,12 @@ class EvidenceBriefBuilderService:
             for hit in outcome.hits[:3]
         )
         lines: list[str] = []
+        if filing_resolution is not None:
+            mode = str(getattr(filing_resolution, "mode", "") or "")
+            if mode not in {"CENTRAL_DEFAULT_NO_SITE_FILING", "NO_CENTRAL_EFFECTIVE_AMENDMENT"}:
+                basis_reason = str(getattr(filing_resolution, "basis_reason", "") or "").strip()
+                if basis_reason:
+                    lines.append(f"[分中心伦理备案依据] {basis_reason}")
         if expired_notice:
             expired_ids = ", ".join(f"{item['clause_id']}@{item['amendment_id']}" for item in expired_notice)
             lines.append(f"[伦理修订/授权变更提醒] 已作废旧引用（{expired_ids}）并基于 {outcome.active_amendment_id} 重新检索。")

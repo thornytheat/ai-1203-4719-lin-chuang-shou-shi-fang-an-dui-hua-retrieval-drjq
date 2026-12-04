@@ -68,6 +68,7 @@ class CrcQueryLedgerService:
                     answer_summary TEXT NOT NULL,
                     citations_json TEXT NOT NULL,
                     expired_citations_json TEXT NOT NULL,
+                    filing_attribution_json TEXT NOT NULL DEFAULT '{}',
                     prev_receipt_sha256 TEXT NOT NULL,
                     receipt_sha256 TEXT NOT NULL,
                     recorded_at_utc TEXT NOT NULL
@@ -80,6 +81,12 @@ class CrcQueryLedgerService:
                 ON crc_query_receipts (protocol_id, site_id, decision_code);
                 """
             )
+            # 轻量迁移：为既有台账库补齐分中心备案依据列（旧回执行保持原样，仅默认空对象）。
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(crc_query_receipts)").fetchall()}
+            if "filing_attribution_json" not in columns:
+                conn.execute(
+                    "ALTER TABLE crc_query_receipts ADD COLUMN filing_attribution_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     @staticmethod
     def _utc_now_iso() -> str:
@@ -98,11 +105,13 @@ class CrcQueryLedgerService:
         rewritten_query: str,
         config_hash: str,
         code_version: str,
+        filing_attribution: dict[str, Any] | None = None,
     ) -> QueryReceiptRecord:
         receipt_id = f"RCP-{uuid.uuid4().hex[:12].upper()}"
         recorded_at = self._utc_now_iso()
         citations_list = [item.to_dict() for item in brief.citations]
         expired_list = [item.to_dict() for item in expiry_report.expired_citations]
+        attribution = dict(filing_attribution or brief.filing_attribution or {})
 
         hash_payload = {
             "receipt_id": receipt_id,
@@ -123,6 +132,9 @@ class CrcQueryLedgerService:
             "citations": citations_list,
             "expired_citations": expired_list,
         }
+        # 备案依据随哈希链封存；空对象（旧版台账/无备案场景）不改变历史载荷形状。
+        if attribution:
+            hash_payload["filing_attribution"] = attribution
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -139,9 +151,9 @@ class CrcQueryLedgerService:
                     revision_digest, acl_digest, config_hash, code_version,
                     cache_key, cache_hit, refused, decision_code,
                     calibrated_confidence, ood_energy, answer_summary,
-                    citations_json, expired_citations_json,
+                    citations_json, expired_citations_json, filing_attribution_json,
                     prev_receipt_sha256, receipt_sha256, recorded_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     receipt_id,
@@ -167,6 +179,7 @@ class CrcQueryLedgerService:
                     brief.answer_summary,
                     json.dumps(citations_list, ensure_ascii=False),
                     json.dumps(expired_list, ensure_ascii=False),
+                    json.dumps(attribution, ensure_ascii=False),
                     prev_hash,
                     receipt_hash,
                     recorded_at,
@@ -200,6 +213,7 @@ class CrcQueryLedgerService:
             answer_summary=str(row["answer_summary"]),
             citations=tuple(json.loads(row["citations_json"])),
             expired_citations=tuple(json.loads(row["expired_citations_json"])),
+            filing_attribution=dict(json.loads(row["filing_attribution_json"] or "{}")),
             prev_receipt_sha256=str(row["prev_receipt_sha256"]),
             receipt_sha256=str(row["receipt_sha256"]),
             recorded_at_utc=str(row["recorded_at_utc"]),
@@ -265,6 +279,8 @@ class CrcQueryLedgerService:
                 "citations": list(record.citations),
                 "expired_citations": list(record.expired_citations),
             }
+            if record.filing_attribution:
+                payload["filing_attribution"] = dict(record.filing_attribution)
             recomputed = self._compute_receipt_hash(payload, expected_prev)
             if record.prev_receipt_sha256 != expected_prev or record.receipt_sha256 != recomputed:
                 broken.append(record.receipt_id)

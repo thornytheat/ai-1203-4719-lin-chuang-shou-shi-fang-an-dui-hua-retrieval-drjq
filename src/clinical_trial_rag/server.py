@@ -13,7 +13,12 @@ from .blinded_role_guard import (
     StaleGrantVersionError,
 )
 from .pipeline import ClinicalTrialRagPipeline
-from .protocol_amend_vault import AmendmentValidationError
+from .protocol_amend_vault import AmendmentBodyConflictError, AmendmentValidationError
+from .site_ethics_filing import (
+    SiteFilingConflictError,
+    SiteFilingValidationError,
+    StaleFilingVersionError,
+)
 
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness, config hash, ACL & ledger integrity summary"},
@@ -21,11 +26,36 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/grants", "summary": "List site blinded role grants"},
     {"method": "POST", "path": "/api/v1/grants/update", "summary": "Optimistic-lock grant update (TRAP-26)"},
     {"method": "GET", "path": "/api/v1/protocols", "summary": "Inspect protocol amendments and effective snapshot"},
-    {"method": "POST", "path": "/api/v1/amendments", "summary": "Ingest ethics-approved protocol amendment"},
-    {"method": "POST", "path": "/api/v1/ask", "summary": "Execute multi-turn blinded eligibility retrieval"},
+    {"method": "POST", "path": "/api/v1/amendments", "summary": "Ingest ethics-approved protocol amendment (idempotent retry; body immutable)"},
+    {"method": "GET", "path": "/api/v1/site-filings", "summary": "List sub-center ethics filings (备案/暂停/撤回)"},
+    {"method": "POST", "path": "/api/v1/site-filings", "summary": "Register sub-center ethics filing for an amendment (idempotent retry)"},
+    {"method": "POST", "path": "/api/v1/site-filings/update", "summary": "Suspend/withdraw/restore site filing with optimistic version lock"},
+    {"method": "POST", "path": "/api/v1/site-filings/resolve", "summary": "Dry-run site version adoption and changed-condition ruling for a query"},
+    {"method": "POST", "path": "/api/v1/ask", "summary": "Execute multi-turn blinded eligibility retrieval with site filing ruling"},
     {"method": "GET", "path": "/api/v1/audit/integrity", "summary": "Bidirectional ACL & ledger chain integrity audit"},
     {"method": "GET", "path": "/api/v1/ledger", "summary": "List persisted CRC query receipts"},
 ]
+
+#: 路由别名：兼容不同部署命名习惯，全部指向同一组分中心伦理备案处理器。
+SITE_FILING_LIST_PATHS = frozenset(
+    {"/api/v1/site-filings", "/api/v1/site-ethics-filings", "/api/v1/ethics-filings", "/api/v1/filings"}
+)
+SITE_FILING_UPDATE_PATHS = frozenset(
+    {
+        "/api/v1/site-filings/update",
+        "/api/v1/site-ethics-filings/update",
+        "/api/v1/ethics-filings/update",
+        "/api/v1/filings/update",
+    }
+)
+SITE_FILING_RESOLVE_PATHS = frozenset(
+    {
+        "/api/v1/site-filings/resolve",
+        "/api/v1/site-ethics-filings/resolve",
+        "/api/v1/ethics-filings/resolve",
+        "/api/v1/filings/resolve",
+    }
+)
 
 
 class ClinicalTrialRagHTTPServer(ThreadingHTTPServer):
@@ -101,6 +131,18 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                     snapshot = pipeline.amend_vault.get_effective_snapshot(protocol_id, as_of)
                     payload["effective_snapshot"] = snapshot.to_dict()
                 self._send_json(HTTPStatus.OK, payload)
+                return
+            if path in SITE_FILING_LIST_PATHS:
+                protocol_id = query.get("protocol_id", [None])[0]
+                site_id = query.get("site_id", [None])[0]
+                status = query.get("status", [None])[0]
+                filings = pipeline.site_filings.list_filings(
+                    protocol_id=protocol_id, site_id=site_id, status=status
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"count": len(filings), "filings": [item.to_dict() for item in filings]},
+                )
                 return
             if path == "/api/v1/audit/integrity":
                 acl_report = pipeline.role_guard.audit_bidirectional_references()
@@ -178,7 +220,7 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/v1/amendments":
-                amendment = pipeline.amend_vault.ingest_amendment(
+                amendment, replayed = pipeline.amend_vault.ingest_amendment_idempotent(
                     protocol_id=str(body.get("protocol_id", "")),
                     amendment_id=str(body.get("amendment_id", "")),
                     ethics_approval_no=str(body.get("ethics_approval_no", "")),
@@ -187,10 +229,98 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                     clauses_payload=body.get("clauses", []),
                     supersedes=body.get("supersedes"),
                 )
-                self._send_json(HTTPStatus.CREATED, {"amendment": amendment.to_dict()})
+                self._send_json(
+                    HTTPStatus.OK if replayed else HTTPStatus.CREATED,
+                    {
+                        "amendment": amendment.to_dict(),
+                        "idempotent_replay": replayed,
+                        "body_immutable": True,
+                    },
+                )
+                return
+
+            if path in SITE_FILING_LIST_PATHS:
+                registration, created = pipeline.site_filings.register_filing(
+                    protocol_id=str(body.get("protocol_id", "")),
+                    site_id=str(body.get("site_id", "")),
+                    amendment_id=str(body.get("amendment_id", "")),
+                    filing_no=str(body.get("filing_no", "")),
+                    filed_at=str(body.get("filed_at", "")),
+                    note=str(body.get("note", "")),
+                    filing_id=str(body["filing_id"]) if body.get("filing_id") else None,
+                )
+                self._send_json(
+                    HTTPStatus.CREATED if created else HTTPStatus.OK,
+                    {
+                        "filing": registration.to_dict(),
+                        "idempotent_replay": not created,
+                    },
+                )
+                return
+
+            if path in SITE_FILING_UPDATE_PATHS:
+                updated = pipeline.site_filings.update_filing_status(
+                    new_status=str(body.get("status", "")),
+                    expected_version=int(body.get("expected_version", 0)),
+                    filing_id=str(body["filing_id"]) if body.get("filing_id") else None,
+                    protocol_id=str(body["protocol_id"]) if body.get("protocol_id") else None,
+                    site_id=str(body["site_id"]) if body.get("site_id") else None,
+                    amendment_id=str(body["amendment_id"]) if body.get("amendment_id") else None,
+                    updated_at=str(body.get("updated_at", "")),
+                    reason=str(body.get("reason", "")),
+                )
+                self._send_json(HTTPStatus.OK, {"filing": updated.to_dict()})
+                return
+
+            if path in SITE_FILING_RESOLVE_PATHS:
+                required_resolve = ("protocol_id", "site_id", "query", "asked_at")
+                missing_resolve = [
+                    field for field in required_resolve if not str(body.get(field, "")).strip()
+                ]
+                if missing_resolve:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"Missing required fields: {', '.join(missing_resolve)}"},
+                    )
+                    return
+                resolution = pipeline.site_filings.resolve_site_version(
+                    protocol_id=str(body["protocol_id"]),
+                    site_id=str(body["site_id"]),
+                    as_of_timestamp=str(body["asked_at"]),
+                    query_text=str(body["query"]),
+                )
+                self._send_json(HTTPStatus.OK, {"resolution": resolution.to_dict()})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+        except AmendmentBodyConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": str(exc),
+                    "error_code": "AMENDMENT_BODY_IMMUTABLE",
+                    "protocol_id": exc.protocol_id,
+                    "amendment_id": exc.amendment_id,
+                    "existing_digest": exc.existing_digest,
+                    "incoming_digest": exc.incoming_digest,
+                },
+            )
+        except SiteFilingConflictError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": str(exc), "error_code": "SITE_FILING_CONFLICT"},
+            )
+        except StaleFilingVersionError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": str(exc),
+                    "error_code": "STALE_FILING_VERSION",
+                    "filing_id": exc.filing_id,
+                    "expected_version": exc.expected_version,
+                    "actual_version": exc.actual_version,
+                },
+            )
         except StaleGrantVersionError as exc:
             self._send_json(
                 HTTPStatus.CONFLICT,
@@ -202,7 +332,13 @@ class ClinicalTrialRagRequestHandler(BaseHTTPRequestHandler):
                     "actual_version": exc.actual_version,
                 },
             )
-        except (ValueError, json.JSONDecodeError, AmendmentValidationError, GrantValidationError) as exc:
+        except (
+            ValueError,
+            json.JSONDecodeError,
+            AmendmentValidationError,
+            GrantValidationError,
+            SiteFilingValidationError,
+        ) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
 

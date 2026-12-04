@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from clinical_trial_rag.blinded_role_guard import BlindedRoleGuardService
 from clinical_trial_rag.eligibility_retriever import RetrievalOutcome
@@ -111,16 +111,37 @@ class CitationExpiryCheckService:
         as_of_timestamp: str,
         rewritten_query: str,
         config_hash: str,
+        site_resolution: Any | None = None,
     ) -> tuple[CitationExpiryReport, RetrievalOutcome | None]:
-        """TRAP-54: invalidate stale session citations and bypass cache on any version/ACL/config drift."""
-        snapshot = self.amend_vault.get_effective_snapshot(protocol_id, as_of_timestamp)
+        """TRAP-54: invalidate stale session citations and bypass cache on any version/ACL/config drift.
+
+        When a :class:`SiteVersionResolution` is supplied, pin evaluation and the
+        cache fingerprint are anchored to the **site-adopted** snapshot (which may
+        be a filed legacy revision) plus the site-filing digest, so a concurrent
+        suspend/withdraw immediately voids the revision and its old citations.
+        """
         acl_digest = self.role_guard.compute_acl_digest(
             protocol_id=protocol_id,
             site_id=site_id,
             user_id=user_id,
         )
-        active_amend_id = snapshot.active_amendment.amendment_id if snapshot.active_amendment else None
-        clause_map = {clause.clause_id: clause for clause in snapshot.clauses}
+        if site_resolution is not None:
+            snapshot = site_resolution.adopted_snapshot
+            active_amend_id = site_resolution.adopted_amendment_id
+            revision_digest = site_resolution.adopted_revision_digest or (
+                snapshot.revision_digest if snapshot is not None else "NO_SITE_FILING"
+            )
+            filing_digest = getattr(site_resolution, "filing_digest", "") or ""
+            filing_status_map = dict(getattr(site_resolution, "filing_status_by_amendment", {}) or {})
+            checked_at_utc = site_resolution.as_of_utc
+        else:
+            snapshot = self.amend_vault.get_effective_snapshot(protocol_id, as_of_timestamp)
+            active_amend_id = snapshot.active_amendment.amendment_id if snapshot.active_amendment else None
+            revision_digest = snapshot.revision_digest
+            filing_digest = ""
+            filing_status_map = {}
+            checked_at_utc = snapshot.as_of_utc
+        clause_map = {clause.clause_id: clause for clause in (snapshot.clauses if snapshot is not None else ())}
 
         prior_pins = self._session_pins.get(session_id, [])
         expired: list[ExpiredCitationRecord] = []
@@ -132,12 +153,16 @@ class CitationExpiryCheckService:
                 continue
             expiry_reason = ""
             current_clause = clause_map.get(pin.clause_id)
+            pin_filing_status = filing_status_map.get(pin.amendment_id)
             if pin.code_version != self.code_version:
                 expiry_reason = "CODE_VERSION_CHANGED"
             elif pin.config_hash != config_hash:
                 expiry_reason = "CONFIG_HASH_CHANGED"
             elif pin.acl_digest != acl_digest:
                 expiry_reason = "BLINDED_ACL_GRANT_CHANGED"
+            elif pin_filing_status in ("SUSPENDED", "WITHDRAWN"):
+                # 分中心备案被暂停/撤回：作废修订立即退出召回，旧引文同时失效。
+                expiry_reason = f"SITE_FILING_{pin_filing_status}"
             elif active_amend_id is None:
                 expiry_reason = "NO_EFFECTIVE_AMENDMENT"
             elif pin.amendment_id != active_amend_id:
@@ -188,9 +213,10 @@ class CitationExpiryCheckService:
             protocol_id=protocol_id,
             site_id=site_id,
             user_id=user_id,
-            revision_digest=snapshot.revision_digest,
+            revision_digest=revision_digest,
             acl_digest=acl_digest,
             query_key=self.build_query_key(rewritten_query),
+            site_filing_digest=filing_digest,
         )
         cache_key = fingerprint.key()
         cached_entry = self._retrieval_cache.get(cache_key)
@@ -199,16 +225,17 @@ class CitationExpiryCheckService:
 
         report = CitationExpiryReport(
             session_id=session_id,
-            checked_at_utc=snapshot.as_of_utc,
+            checked_at_utc=checked_at_utc,
             requires_re_retrieval=requires_re_retrieval,
             cache_hit=cache_hit,
             cache_key=cache_key,
             active_amendment_id=active_amend_id,
-            current_revision_digest=snapshot.revision_digest,
+            current_revision_digest=revision_digest,
             current_acl_digest=acl_digest,
             retained_clause_ids=tuple(sorted(set(retained))),
             expired_citations=tuple(expired),
             invalidation_reasons=tuple(reasons),
+            site_filing_digest=filing_digest,
         )
         return report, (cached_entry.outcome if cache_hit and cached_entry is not None else None)
 
@@ -229,6 +256,7 @@ class CitationExpiryCheckService:
             revision_digest=outcome.revision_digest,
             acl_digest=outcome.acl_digest,
             query_key=self.build_query_key(rewritten_query),
+            site_filing_digest=getattr(outcome, "site_filing_digest", "") or "",
         )
         cache_key = fingerprint.key()
         self._retrieval_cache[cache_key] = CachedRetrievalEntry(

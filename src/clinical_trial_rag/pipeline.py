@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +16,19 @@ from .citation_expiry_check import CitationExpiryCheckService
 from .config import RuntimeConfig
 from .crc_query_ledger import CrcQueryLedgerService, LedgerExportSummary
 from .dialog_coref_tracker import DialogCorefTrackerService
-from .eligibility_retriever import EligibilityRetrieverService
+from .eligibility_retriever import EligibilityRetrieverService, RetrievalOutcome
 from .evidence_brief_builder import EvidenceBriefBuilderService
 from .protocol_amend_vault import ProtocolAmendVaultService, normalize_to_utc
+from .site_ethics_filing import SiteEthicsFilingService
 
 
 class ClinicalTrialRagPipeline:
-    """End-to-end orchestrator wiring the seven domain modules in strict DAG order."""
+    """End-to-end orchestrator wiring the eight domain modules in strict DAG order.
+
+    M8 ``site_ethics_filing`` resolves the site-applicable amendment version
+    (filed current / filed legacy / defer / void fallback) before retrieval and
+    injects the site snapshot + filing fingerprint into expiry/cache handling.
+    """
 
     def __init__(self, config: RuntimeConfig) -> None:
         self.config = config
@@ -29,6 +36,12 @@ class ClinicalTrialRagPipeline:
         db_path = self.config.db_path
         self.role_guard = BlindedRoleGuardService(db_path=db_path)
         self.amend_vault = ProtocolAmendVaultService(db_path=db_path)
+        self.site_filings = SiteEthicsFilingService(
+            db_path=db_path,
+            amend_vault=self.amend_vault,
+        )
+        # 单数别名，兼容不同调用命名习惯（同一服务实例）。
+        self.site_filing = self.site_filings
         self.coref_tracker = DialogCorefTrackerService(max_history_turns=config.max_history_turns)
         self.retriever = EligibilityRetrieverService(
             role_guard=self.role_guard,
@@ -47,6 +60,7 @@ class ClinicalTrialRagPipeline:
         base = Path(sample_dir)
         grants_file = base / "site_blinded_grants.json"
         amendments_file = base / "protocol_amendments.json"
+        filings_file = base / "site_ethics_filings.json"
         if not grants_file.is_file() or not amendments_file.is_file():
             raise ValueError(f"Sample data files missing in {base}")
         with grants_file.open("r", encoding="utf-8") as handle:
@@ -55,13 +69,64 @@ class ClinicalTrialRagPipeline:
             amend_payload = json.load(handle)
         grant_stats = self.role_guard.load_seed_payload(grants_payload)
         amend_count = self.amend_vault.load_seed_payload(amend_payload)
+        filing_count = 0
+        if filings_file.is_file():
+            with filings_file.open("r", encoding="utf-8") as handle:
+                filings_payload = json.load(handle)
+            filing_count = self.site_filings.load_seed_payload(filings_payload)
         integrity = self.role_guard.audit_bidirectional_references()
         return {
             "protocols_loaded": grant_stats["protocols_loaded"],
             "grants_loaded": grant_stats["grants_loaded"],
             "amendments_loaded": amend_count,
+            "site_filings_loaded": filing_count,
             "referential_integrity": integrity.to_dict(),
         }
+
+    def resolve_site_filing(
+        self,
+        protocol_id: str,
+        site_id: str,
+        asked_at: str,
+        query: str,
+    ) -> Any:
+        as_of_utc, _ = normalize_to_utc(asked_at)
+        return self.site_filings.resolve_site_version(
+            protocol_id=protocol_id,
+            site_id=site_id,
+            as_of_timestamp=as_of_utc,
+            query_text=query,
+        )
+
+    def _build_filing_gate_outcome(
+        self,
+        resolution: Any,
+        site_id: str,
+        user_id: str,
+    ) -> RetrievalOutcome:
+        acl_digest = self.role_guard.compute_acl_digest(
+            protocol_id=resolution.protocol_id,
+            site_id=site_id,
+            user_id=user_id,
+        )
+        return RetrievalOutcome(
+            protocol_id=resolution.protocol_id,
+            site_id=site_id,
+            user_id=user_id,
+            as_of_utc=resolution.as_of_utc,
+            active_amendment_id=resolution.adopted_amendment_id,
+            revision_digest=resolution.adopted_revision_digest or "NO_SITE_FILING",
+            acl_digest=acl_digest,
+            status_code=resolution.decision_code or "SITE_FILING_PENDING_CHANGED_CONDITION",
+            total_candidate_clauses=0,
+            authorized_clause_count=0,
+            denied_clause_count=0,
+            denied_reasons={},
+            excluded_future_amendments=(),
+            hits=(),
+            site_filing_digest=resolution.filing_digest,
+            filing_attribution=resolution.to_dict(),
+        )
 
     def ask_turn(
         self,
@@ -79,6 +144,15 @@ class ClinicalTrialRagPipeline:
             asked_at_utc=as_of_utc,
             default_protocol_id=protocol_id,
         )
+        # 分中心伦理备案裁定：确定本中心在该时刻实际适用的修订版本，
+        # 并按追问涉及的筛选条件决定“沿用已备案旧版”还是“暂缓”。
+        resolution = self.site_filings.resolve_site_version(
+            protocol_id=protocol_id,
+            site_id=site_id,
+            as_of_timestamp=as_of_utc,
+            query_text=resolved.rewritten_query,
+        )
+        filing_attribution = resolution.to_dict()
         expiry_report, cached_outcome = self.expiry_checker.inspect_and_lookup_cache(
             session_id=session_id,
             protocol_id=protocol_id,
@@ -87,9 +161,20 @@ class ClinicalTrialRagPipeline:
             as_of_timestamp=as_of_utc,
             rewritten_query=resolved.rewritten_query,
             config_hash=self.config.config_hash,
+            site_resolution=resolution,
         )
         if cached_outcome is not None:
             outcome = cached_outcome
+        elif resolution.defer:
+            # 暂缓裁定：不调用 BM25 检索旧版正文，避免漏掉新版新增排除条件。
+            outcome = self._build_filing_gate_outcome(resolution, site_id, user_id)
+            self.expiry_checker.record_retrieval_and_pins(
+                session_id=session_id,
+                turn_no=resolved.turn_no,
+                rewritten_query=resolved.rewritten_query,
+                config_hash=self.config.config_hash,
+                outcome=outcome,
+            )
         else:
             outcome = self.retriever.retrieve(
                 protocol_id=protocol_id,
@@ -97,6 +182,12 @@ class ClinicalTrialRagPipeline:
                 user_id=user_id,
                 as_of_timestamp=as_of_utc,
                 resolved_query=resolved,
+                snapshot_override=resolution.adopted_snapshot,
+            )
+            outcome = replace(
+                outcome,
+                site_filing_digest=resolution.filing_digest,
+                filing_attribution=filing_attribution,
             )
             self.expiry_checker.record_retrieval_and_pins(
                 session_id=session_id,
@@ -112,7 +203,10 @@ class ClinicalTrialRagPipeline:
             raw_query=query,
             outcome=outcome,
             expiry_report=expiry_report,
+            filing_resolution=resolution,
         )
+        # 回执/摘要原样封存采用的修订与依据；台账仅追加，不回写历史回执。
+        brief = replace(brief, filing_attribution=filing_attribution)
         receipt = self.ledger.append_receipt(
             brief=brief,
             expiry_report=expiry_report,
@@ -120,13 +214,16 @@ class ClinicalTrialRagPipeline:
             rewritten_query=resolved.rewritten_query,
             config_hash=self.config.config_hash,
             code_version=self.config.code_version,
+            filing_attribution=filing_attribution,
         )
         return {
             "receipt_id": receipt.receipt_id,
             "resolved_query": resolved.to_dict(),
+            "site_filing": filing_attribution,
             "expiry_report": expiry_report.to_dict(),
             "retrieval": outcome.to_dict(),
             "brief": brief.to_dict(),
+            "receipt": receipt.to_dict(),
         }
 
     def replay_sample_sessions(self, sessions_file: str | Path) -> list[dict[str, Any]]:
@@ -269,12 +366,20 @@ class ClinicalTrialRagPipeline:
     def health_summary(self) -> dict[str, Any]:
         integrity = self.role_guard.audit_bidirectional_references()
         ledger_check = self.ledger.verify_ledger_integrity()
+        filings = self.site_filings.list_filings()
+        filing_by_status: dict[str, int] = {}
+        for filing in filings:
+            filing_by_status[filing.status] = filing_by_status.get(filing.status, 0) + 1
         return {
             "status": "ok",
             "service": "clinical_trial_rag",
             "config": self.config.to_summary(),
             "stage_dag": list(self.expiry_checker.stage_order),
             "cache_entries": self.expiry_checker.cache_size(),
+            "site_filings": {
+                "total": len(filings),
+                "by_status": filing_by_status,
+            },
             "acl_referential_integrity": integrity.to_dict(),
             "ledger_integrity": ledger_check.to_dict(),
         }

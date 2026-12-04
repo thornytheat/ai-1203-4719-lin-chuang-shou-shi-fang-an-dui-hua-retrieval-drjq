@@ -29,6 +29,7 @@ class QueryReceiptRecord:
     answer_summary: str
     citations: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     expired_citations: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    filing_attribution: dict[str, Any] = field(default_factory=dict)
     prev_receipt_sha256: str = ""
     receipt_sha256: str = ""
     recorded_at_utc: str = ""
@@ -58,6 +59,7 @@ class QueryReceiptRecord:
             "answer_summary": self.answer_summary,
             "citations": list(self.citations),
             "expired_citations": list(self.expired_citations),
+            "filing_attribution": dict(self.filing_attribution),
             "prev_receipt_sha256": self.prev_receipt_sha256,
             "receipt_sha256": self.receipt_sha256,
             "recorded_at_utc": self.recorded_at_utc,

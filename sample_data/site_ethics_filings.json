@@ -1,0 +1,52 @@
+{
+  "filings": [
+    {
+      "protocol_id": "ONCO-2026-III",
+      "site_id": "SITE-BJ-01",
+      "amendment_id": "AMD-2.0",
+      "filing_no": "BJ-EC-FIL-20261101-01",
+      "filed_at": "2026-11-01T09:00:00+08:00",
+      "note": "北京中心完成 AMD-2.0 初版伦理备案"
+    },
+    {
+      "protocol_id": "ONCO-2026-III",
+      "site_id": "SITE-BJ-01",
+      "amendment_id": "AMD-3.0",
+      "filing_no": "BJ-EC-FIL-20261116-03",
+      "filed_at": "2026-11-15T16:30:00Z",
+      "note": "总中心 AMD-3.0 生效当日完成北京中心伦理备案（UTC 11-15 16:30 = 北京 11-16 00:30）"
+    },
+    {
+      "protocol_id": "ONCO-2026-III",
+      "site_id": "SITE-SH-02",
+      "amendment_id": "AMD-2.0",
+      "filing_no": "SH-EC-FIL-20261102-01",
+      "filed_at": "2026-11-02T09:30:00+08:00",
+      "note": "上海中心仅完成 AMD-2.0 备案；AMD-3.0 备案流程进行中"
+    },
+    {
+      "protocol_id": "ONCO-2026-III",
+      "site_id": "SITE-GZ-03",
+      "amendment_id": "AMD-2.0",
+      "filing_no": "GZ-EC-FIL-20261102-01",
+      "filed_at": "2026-11-02T09:00:00+08:00",
+      "note": "广州中心仅完成 AMD-2.0 备案；总中心 AMD-3.0 已生效但本中心尚未备案，用于条件级沿用/暂缓裁定演示"
+    },
+    {
+      "protocol_id": "CARDIO-2026-II",
+      "site_id": "SITE-BJ-01",
+      "amendment_id": "AMD-1.0",
+      "filing_no": "BJ-CARD-FIL-20261101-01",
+      "filed_at": "2026-11-01T12:00:00Z",
+      "note": "北京中心 CARDIO 方案初版备案"
+    },
+    {
+      "protocol_id": "CARDIO-2026-II",
+      "site_id": "SITE-CD-04",
+      "amendment_id": "AMD-1.0",
+      "filing_no": "CD-CARD-FIL-20261103-01",
+      "filed_at": "2026-11-03T03:00:00Z",
+      "note": "成都中心 CARDIO 方案初版备案"
+    }
+  ]
+}
